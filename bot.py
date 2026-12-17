@@ -1,16 +1,43 @@
 import logging
 import os
 import time
+
 import discord
+import wavelink
 from discord import app_commands
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 COLOR = 0x243B70
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("asgard.apollo")
+
 
 def guild_id(value):
     if not value or not value.isascii() or not value.isdecimal() or not 0 < int(value) < 2**64:
         raise ValueError("DISCORD_GUILD_ID must be a valid snowflake")
     return int(value)
+
+
+def env_bool(name, default=False):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def lavalink_uri():
+    host = os.environ.get("LAVALINK_HOST", "").strip()
+    if not host:
+        raise SystemExit("LAVALINK_HOST is required")
+    host = host.removeprefix("https://").removeprefix("http://").rstrip("/")
+    port = os.getenv("LAVALINK_PORT", "443").strip()
+    scheme = "https" if env_bool("LAVALINK_SECURE", True) else "http"
+    return f"{scheme}://{host}:{port}"
+
 
 def build_client(target):
     guild = discord.Object(id=target)
@@ -21,33 +48,123 @@ def build_client(target):
 
     class Apollo(discord.Client):
         async def setup_hook(self):
+            password = os.environ.get("LAVALINK_PASSWORD", "").strip()
+            if not password:
+                raise RuntimeError("LAVALINK_PASSWORD is required")
+            node = wavelink.Node(
+                uri=lavalink_uri(),
+                password=password,
+                identifier="fadehost",
+            )
+            await wavelink.Pool.connect(nodes=[node], client=self)
+            log.info("Connecting to Lavalink at %s", lavalink_uri())
             await tree.sync(guild=guild)
 
         async def on_ready(self):
-            logging.info("Apollo ready: %s", self.user)
+            log.info("Apollo ready as %s", self.user)
 
-    client = Apollo(intents=intents, allowed_mentions=discord.AllowedMentions.none(),
-                    activity=discord.Game("Apollo | Music coming soon"))
+        async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload):
+            log.info("Lavalink node ready: %s", payload.node.identifier)
+
+        async def on_wavelink_node_closed(self, payload: wavelink.NodeClosedEventPayload):
+            log.warning("Lavalink node closed: %s", payload.node.identifier)
+
+    client = Apollo(
+        intents=intents,
+        allowed_mentions=discord.AllowedMentions.none(),
+        activity=discord.Game("Apollo | Ready to play"),
+    )
     tree = app_commands.CommandTree(client)
 
     @tree.command(name="ping", description="Check Apollo latency", guild=guild)
     async def ping(interaction: discord.Interaction):
-        await interaction.response.send_message(f"Pong! {client.latency * 1000:.0f} ms", ephemeral=True)
+        await interaction.response.send_message(
+            f"Pong! {client.latency * 1000:.0f} ms", ephemeral=True
+        )
 
     @tree.command(name="version", description="Show Apollo version", guild=guild)
     async def version(interaction: discord.Interaction):
         await interaction.response.send_message(f"Apollo {VERSION}", ephemeral=True)
 
-    @tree.command(name="health", description="Check Apollo health", guild=guild)
+    @tree.command(name="health", description="Check Apollo and Lavalink health", guild=guild)
     async def health(interaction: discord.Interaction):
+        node = wavelink.Pool.get_node()
         embed = discord.Embed(title="APOLLO | Health", color=COLOR)
-        embed.add_field(name="Gateway", value="Ready" if client.is_ready() else "Connecting")
-        embed.add_field(name="Uptime", value=f"{int(time.monotonic()-started)} seconds")
-        embed.add_field(name="Audio engine", value="Not configured (Phase 1)", inline=False)
+        embed.add_field(name="Discord gateway", value="Ready" if client.is_ready() else "Connecting")
+        embed.add_field(name="Lavalink", value="Connected" if node.status == wavelink.NodeStatus.CONNECTED else str(node.status))
+        embed.add_field(name="Uptime", value=f"{int(time.monotonic() - started)} seconds")
         embed.set_footer(text=f"Asgard Apollo • {VERSION}")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
+    @tree.command(name="play", description="Play a track or search for one", guild=guild)
+    @app_commands.describe(query="A track name or supported URL")
+    async def play(interaction: discord.Interaction, query: str):
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("Use this command in a server.", ephemeral=True)
+            return
+        voice = interaction.user.voice
+        if voice is None or voice.channel is None:
+            await interaction.response.send_message("Join a voice channel first.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        try:
+            tracks = await wavelink.Playable.search(query)
+            if not tracks:
+                await interaction.followup.send("I couldn't find a playable track.")
+                return
+            player = interaction.guild.voice_client
+            if player is None:
+                player = await voice.channel.connect(cls=wavelink.Player)
+            elif player.channel != voice.channel:
+                await interaction.followup.send("Move into my voice channel to control playback.")
+                return
+            track = tracks[0]
+            await player.play(track)
+            await interaction.followup.send(f"▶️ Playing **{track.title}**")
+        except Exception:
+            log.exception("Play request failed")
+            await interaction.followup.send(
+                "Playback failed. Check the Lavalink connection and source plugins in the logs."
+            )
+
+    @tree.command(name="skip", description="Skip the current track", guild=guild)
+    async def skip(interaction: discord.Interaction):
+        player = interaction.guild.voice_client if interaction.guild else None
+        if not isinstance(player, wavelink.Player) or not player.current:
+            await interaction.response.send_message("Nothing is playing.", ephemeral=True)
+            return
+        await player.stop()
+        await interaction.response.send_message("⏭️ Skipped.")
+
+    @tree.command(name="pause", description="Pause playback", guild=guild)
+    async def pause(interaction: discord.Interaction):
+        player = interaction.guild.voice_client if interaction.guild else None
+        if not isinstance(player, wavelink.Player) or not player.current:
+            await interaction.response.send_message("Nothing is playing.", ephemeral=True)
+            return
+        await player.pause(True)
+        await interaction.response.send_message("⏸️ Paused.")
+
+    @tree.command(name="resume", description="Resume playback", guild=guild)
+    async def resume(interaction: discord.Interaction):
+        player = interaction.guild.voice_client if interaction.guild else None
+        if not isinstance(player, wavelink.Player) or not player.current:
+            await interaction.response.send_message("Nothing is playing.", ephemeral=True)
+            return
+        await player.pause(False)
+        await interaction.response.send_message("▶️ Resumed.")
+
+    @tree.command(name="stop", description="Stop playback and leave voice", guild=guild)
+    async def stop(interaction: discord.Interaction):
+        player = interaction.guild.voice_client if interaction.guild else None
+        if not isinstance(player, wavelink.Player):
+            await interaction.response.send_message("I'm not in a voice channel.", ephemeral=True)
+            return
+        await player.disconnect()
+        await interaction.response.send_message("⏹️ Stopped and disconnected.")
+
     return client, tree
+
 
 def main():
     token = os.environ.get("DISCORD_TOKEN", "").strip()
@@ -55,6 +172,7 @@ def main():
         raise SystemExit("DISCORD_TOKEN is required")
     client, _ = build_client(guild_id(os.environ.get("DISCORD_GUILD_ID")))
     client.run(token)
+
 
 if __name__ == "__main__":
     main()
