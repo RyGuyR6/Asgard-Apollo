@@ -66,9 +66,6 @@ def build_client(target):
         async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload):
             log.info("Lavalink node ready: %s", payload.node.identifier)
 
-        async def on_wavelink_node_closed(self, payload: wavelink.NodeClosedEventPayload):
-            log.warning("Lavalink node closed: %s", payload.node.identifier)
-
     client = Apollo(
         intents=intents,
         allowed_mentions=discord.AllowedMentions.none(),
