@@ -11,8 +11,10 @@ class FoundationTests(unittest.TestCase):
     def test_commands_and_intents(self):
         import discord
         client, tree = build_client(123456789)
-        self.assertEqual({c.name for c in tree.get_commands(guild=discord.Object(id=123456789))},
-                         {"ping", "health", "version"})
+        self.assertEqual(
+            {c.name for c in tree.get_commands(guild=discord.Object(id=123456789))},
+            {"ping", "health", "version", "play", "skip", "pause", "resume", "stop"},
+        )
         self.assertFalse(client.intents.message_content)
         self.assertFalse(client.intents.members)
         self.assertTrue(client.intents.voice_states)
