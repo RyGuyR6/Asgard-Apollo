@@ -1,1 +1,2 @@
 discord.py>=2.5,<3
+wavelink>=3.5.1,<4
