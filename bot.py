@@ -39,6 +39,80 @@ def lavalink_uri():
     return f"{scheme}://{host}:{port}"
 
 
+
+def now_playing_embed(track, requester=None):
+    embed = discord.Embed(
+        title="🔱 ASGARD APOLLO | NOW PLAYING",
+        description=f"**[{track.title}]({track.uri})**\n{getattr(track, 'author', 'Unknown artist')}",
+        color=0x7C3AED,
+    )
+    artwork = getattr(track, "artwork", None) or getattr(track, "artwork_url", None)
+    if artwork:
+        embed.set_thumbnail(url=artwork)
+    length = getattr(track, "length", None)
+    if length:
+        seconds = int(length // 1000)
+        embed.add_field(name="Duration", value=f"{seconds // 60}:{seconds % 60:02d}", inline=True)
+    if requester:
+        embed.add_field(name="Requested by", value=requester.display_name, inline=True)
+    embed.set_footer(text="ASGARD • SOUND OF THE REALMS")
+    return embed
+
+
+class MusicControls(discord.ui.View):
+    """Persistent controls attached to Apollo now-playing messages."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def _control(self, interaction: discord.Interaction, action: str):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        player = guild.voice_client if guild else None
+        if not isinstance(player, wavelink.Player):
+            return await interaction.followup.send("Apollo isn't connected to a voice channel.", ephemeral=True)
+
+        member = interaction.user
+        member_voice = getattr(member, "voice", None)
+        if not member_voice or member_voice.channel != player.channel:
+            return await interaction.followup.send("Join Apollo's voice channel to use these controls.", ephemeral=True)
+
+        try:
+            if action == "pause":
+                await player.pause(True)
+                message = "⏸️ Playback paused."
+            elif action == "resume":
+                await player.pause(False)
+                message = "▶️ Playback resumed."
+            elif action == "skip":
+                if not player.current:
+                    return await interaction.followup.send("Nothing is playing.", ephemeral=True)
+                await player.stop()
+                message = "⏭️ Track skipped."
+            else:
+                await player.disconnect()
+                message = "⏹️ Playback stopped; Apollo left voice."
+            await interaction.followup.send(message, ephemeral=True)
+        except Exception:
+            log.exception("Music control failed: action=%s guild=%s", action, guild.id)
+            await interaction.followup.send("Apollo couldn't apply that control. Check the bot logs.", ephemeral=True)
+
+    @discord.ui.button(label="Pause", emoji="⏸️", style=discord.ButtonStyle.secondary, custom_id="apollo:music:pause")
+    async def pause_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._control(interaction, "pause")
+
+    @discord.ui.button(label="Resume", emoji="▶️", style=discord.ButtonStyle.success, custom_id="apollo:music:resume")
+    async def resume_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._control(interaction, "resume")
+
+    @discord.ui.button(label="Skip", emoji="⏭️", style=discord.ButtonStyle.primary, custom_id="apollo:music:skip")
+    async def skip_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._control(interaction, "skip")
+
+    @discord.ui.button(label="Stop", emoji="⏹️", style=discord.ButtonStyle.danger, custom_id="apollo:music:stop")
+    async def stop_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._control(interaction, "stop")
+
 def build_client(target):
     guild = discord.Object(id=target)
     started = time.monotonic()
@@ -59,6 +133,7 @@ def build_client(target):
             await wavelink.Pool.connect(nodes=[node], client=self)
             log.info("Connecting to Lavalink at %s", lavalink_uri())
             await tree.sync(guild=guild)
+            self.add_view(MusicControls())
 
         async def on_ready(self):
             log.info("Apollo ready as %s", self.user)
@@ -117,7 +192,7 @@ def build_client(target):
                 return
             track = tracks[0]
             await player.play(track)
-            await interaction.followup.send(f"▶️ Playing **{track.title}**")
+            await interaction.followup.send(embed=now_playing_embed(track, interaction.user), view=MusicControls())
         except Exception:
             log.exception("Play request failed")
             await interaction.followup.send(

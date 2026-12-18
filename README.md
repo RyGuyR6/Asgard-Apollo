@@ -17,7 +17,10 @@ Apollo uses Wavelink 3.5.1 or later, a Lavalink client listed as DAVE-compatible
 
 ## Commands
 
-- `/play query`: search for or play a track URL
+- Create a dedicated `#music` text channel for Apollo commands and playback cards.
+- Join any voice channel, including a Guardian-created temporary room, then use `/play query` in `#music`; Apollo joins the voice channel you're currently in.
+- `/play query`: search for or play a track URL; posts an Asgard-themed now-playing embed with artwork and persistent Pause, Resume, Skip, and Stop buttons in the text channel where it was used.
+- Apollo can play in one voice channel per server at a time. To move it to another room, stop playback first, then run `/play` from the new room.
 - `/skip`: stop the current track
 - `/pause` and `/resume`: control playback
 - `/stop`: stop playback and leave voice
