@@ -42,7 +42,7 @@ def lavalink_uri():
 
 def now_playing_embed(track, requester=None):
     embed = discord.Embed(
-        title="🎶 VALHALLA | NOW PLAYING",
+        title="🎶 THE LONGHOUSE | NOW PLAYING",
         description=f"**[{track.title}]({track.uri})**\n{getattr(track, 'author', 'Unknown artist')}",
         color=0x7C3AED,
     )
@@ -57,6 +57,34 @@ def now_playing_embed(track, requester=None):
         embed.add_field(name="Requested by", value=requester.display_name, inline=True)
     embed.set_footer(text="ASGARD APOLLO • MUSIC OF THE REALMS")
     return embed
+
+
+def music_panel_embed(avatar_url=None):
+    embed = discord.Embed(
+        title="🔱 THE LONGHOUSE | MUSIC CONTROLS",
+        description="Join any voice room—including a temporary room—then press **Play** and enter a song or search.",
+        color=0x7C3AED,
+    )
+    embed.add_field(
+        name="🎧 Playback",
+        value="Apollo joins the voice channel you're in. Use the buttons below to pause, resume, skip, or stop.",
+        inline=False,
+    )
+    if avatar_url:
+        embed.set_thumbnail(url=avatar_url)
+    embed.set_footer(text="ASGARD APOLLO • MUSIC OF THE REALMS")
+    return embed
+
+
+class PlayModal(discord.ui.Modal, title="Play music in the Longhouse"):
+    query = discord.ui.TextInput(
+        label="Song, artist, or supported URL",
+        placeholder="Search or paste a track link",
+        max_length=200,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await play_query(interaction, str(self.query))
 
 
 class MusicControls(discord.ui.View):
@@ -97,6 +125,10 @@ class MusicControls(discord.ui.View):
             log.exception("Music control failed: action=%s guild=%s", action, guild.id)
             await interaction.followup.send("Apollo couldn't apply that control. Check the bot logs.", ephemeral=True)
 
+    @discord.ui.button(label="Play", emoji="🎶", style=discord.ButtonStyle.primary, custom_id="apollo:music:play")
+    async def play_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(PlayModal())
+
     @discord.ui.button(label="Pause", emoji="⏸️", style=discord.ButtonStyle.secondary, custom_id="apollo:music:pause")
     async def pause_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._control(interaction, "pause")
@@ -112,6 +144,36 @@ class MusicControls(discord.ui.View):
     @discord.ui.button(label="Stop", emoji="⏹️", style=discord.ButtonStyle.danger, custom_id="apollo:music:stop")
     async def stop_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._control(interaction, "stop")
+
+
+async def play_query(interaction: discord.Interaction, query: str):
+    guild = interaction.guild
+    member = interaction.user
+    voice = getattr(member, "voice", None)
+    if not guild or not isinstance(member, discord.Member):
+        return await interaction.response.send_message("Use this in a server.", ephemeral=True)
+    if voice is None or voice.channel is None:
+        return await interaction.response.send_message("Join the voice channel you want Apollo to use, then try again.", ephemeral=True)
+
+    await interaction.response.defer()
+    try:
+        tracks = await wavelink.Playable.search(query)
+        if not tracks:
+            await interaction.followup.send("I couldn't find a playable track.")
+            return
+        player = guild.voice_client
+        if player is None:
+            player = await voice.channel.connect(cls=wavelink.Player)
+        elif player.channel != voice.channel:
+            await player.move_to(voice.channel)
+        track = tracks[0]
+        await player.play(track)
+        await interaction.followup.send(embed=now_playing_embed(track, member), view=MusicControls())
+    except Exception:
+        log.exception("Play request failed")
+        await interaction.followup.send(
+            "Playback failed. Check the Lavalink connection and source plugins in the logs."
+        )
 
 def build_client(target):
     guild = discord.Object(id=target)
@@ -168,36 +230,19 @@ def build_client(target):
         embed.set_footer(text=f"Asgard Apollo • {VERSION}")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
+    @tree.command(name="music-panel", description="Post the Longhouse music controls in this channel", guild=guild)
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def music_panel(interaction: discord.Interaction):
+        avatar = client.user.display_avatar.url if client.user else None
+        await interaction.response.send_message(
+            embed=music_panel_embed(avatar),
+            view=MusicControls(),
+        )
+
     @tree.command(name="play", description="Play a track or search for one", guild=guild)
     @app_commands.describe(query="A track name or supported URL")
     async def play(interaction: discord.Interaction, query: str):
-        if not interaction.guild or not isinstance(interaction.user, discord.Member):
-            await interaction.response.send_message("Use this command in a server.", ephemeral=True)
-            return
-        voice = interaction.user.voice
-        if voice is None or voice.channel is None:
-            await interaction.response.send_message("Join a voice channel first.", ephemeral=True)
-            return
-        await interaction.response.defer()
-        try:
-            tracks = await wavelink.Playable.search(query)
-            if not tracks:
-                await interaction.followup.send("I couldn't find a playable track.")
-                return
-            player = interaction.guild.voice_client
-            if player is None:
-                player = await voice.channel.connect(cls=wavelink.Player)
-            elif player.channel != voice.channel:
-                await interaction.followup.send("Move into my voice channel to control playback.")
-                return
-            track = tracks[0]
-            await player.play(track)
-            await interaction.followup.send(embed=now_playing_embed(track, interaction.user), view=MusicControls())
-        except Exception:
-            log.exception("Play request failed")
-            await interaction.followup.send(
-                "Playback failed. Check the Lavalink connection and source plugins in the logs."
-            )
+        await play_query(interaction, query)
 
     @tree.command(name="skip", description="Skip the current track", guild=guild)
     async def skip(interaction: discord.Interaction):
