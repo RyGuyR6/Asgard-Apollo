@@ -163,7 +163,7 @@ async def play_query(interaction: discord.Interaction, query: str):
             return
         player = guild.voice_client
         if player is None:
-            player = await voice.channel.connect(cls=wavelink.Player)
+            player = await voice.channel.connect(cls=ApolloPlayer)
         elif player.channel != voice.channel:
             await player.move_to(voice.channel)
         track = tracks[0]
@@ -174,6 +174,47 @@ async def play_query(interaction: discord.Interaction, query: str):
         await interaction.followup.send(
             "Playback failed. Check the Lavalink connection and source plugins in the logs."
         )
+
+
+class ApolloPlayer(wavelink.Player):
+    """Wavelink player with safe voice-handshake diagnostics."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._apollo_saw_voice_state = False
+        self._apollo_saw_voice_server = False
+
+    async def connect(self, *args, **kwargs):
+        self._apollo_saw_voice_state = False
+        self._apollo_saw_voice_server = False
+        try:
+            await super().connect(*args, **kwargs)
+        except wavelink.ChannelTimeoutException:
+            log.error(
+                "Voice handshake timed out: voice_state_received=%s voice_server_received=%s "
+                "lavalink_status=%s channel_id=%s",
+                self._apollo_saw_voice_state,
+                self._apollo_saw_voice_server,
+                self.node.status,
+                getattr(self.channel, "id", None),
+            )
+            raise
+        else:
+            log.info("Voice handshake completed for channel_id=%s", getattr(self.channel, "id", None))
+
+    async def on_voice_state_update(self, data, /):
+        self._apollo_saw_voice_state = True
+        log.info("Discord voice-state update received: channel_id=%s", data.get("channel_id"))
+        await super().on_voice_state_update(data)
+
+    async def on_voice_server_update(self, data, /):
+        self._apollo_saw_voice_server = True
+        log.info(
+            "Discord voice-server update received: endpoint_present=%s token_present=%s",
+            bool(data.get("endpoint")),
+            bool(data.get("token")),
+        )
+        await super().on_voice_server_update(data)
 
 def build_client(target):
     guild = discord.Object(id=target)
