@@ -216,6 +216,49 @@ class ApolloPlayer(wavelink.Player):
         )
         await super().on_voice_server_update(data)
 
+    async def _dispatch_voice_update(self):
+        """Log safe Lavalink error details when Discord voice data is rejected."""
+        assert self.guild is not None
+        voice = self._voice_state["voice"]
+        session_id = voice.get("session_id")
+        token = voice.get("token")
+        endpoint = voice.get("endpoint")
+        channel_id = self._voice_state.get("channel_id")
+
+        if not session_id or not token or not endpoint:
+            log.error(
+                "Voice update incomplete: session_present=%s token_present=%s "
+                "endpoint_present=%s channel_id=%s",
+                bool(session_id),
+                bool(token),
+                bool(endpoint),
+                channel_id,
+            )
+            return
+
+        request = {
+            "voice": {
+                "sessionId": session_id,
+                "token": token,
+                "endpoint": endpoint,
+                "channelId": channel_id,
+            }
+        }
+        try:
+            await self.node._update_player(self.guild.id, data=request)
+        except wavelink.LavalinkException as exc:
+            # Do not log the request payload: it contains Discord's short-lived voice token.
+            log.error(
+                "Lavalink rejected Discord voice update: status=%s error=%s path=%s",
+                exc.status,
+                exc.error,
+                exc.path,
+            )
+            await self.disconnect()
+        else:
+            self._connected = True
+            self._connection_event.set()
+
 def build_client(target):
     guild = discord.Object(id=target)
     started = time.monotonic()
