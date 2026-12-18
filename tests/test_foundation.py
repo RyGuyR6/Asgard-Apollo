@@ -13,7 +13,7 @@ class FoundationTests(unittest.TestCase):
         client, tree = build_client(123456789)
         self.assertEqual(
             {c.name for c in tree.get_commands(guild=discord.Object(id=123456789))},
-            {"ping", "health", "version", "play", "skip", "pause", "resume", "stop"},
+            {"ping", "health", "version", "play", "skip", "pause", "resume", "stop", "music-panel"},
         )
         self.assertFalse(client.intents.message_content)
         self.assertFalse(client.intents.members)
