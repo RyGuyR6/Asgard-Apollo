@@ -17,7 +17,7 @@ Apollo uses Wavelink 3.5.1 or later, a Lavalink client listed as DAVE-compatible
 
 ## Commands
 
-- `/play query`: search for or play a track URL
+- `/play query`: search for or play a track URL; posts an Asgard-themed now-playing embed with artwork and persistent Pause, Resume, Skip, and Stop buttons
 - `/skip`: stop the current track
 - `/pause` and `/resume`: control playback
 - `/stop`: stop playback and leave voice
