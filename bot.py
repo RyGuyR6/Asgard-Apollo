@@ -170,6 +170,9 @@ async def play_query(interaction: discord.Interaction, query: str):
         player._apollo_fallback_tracks = list(tracks[1:6])
         player._apollo_attempted_encoded = track.encoded
         player._apollo_requester = member
+        player._apollo_search_query = query
+        player._apollo_can_try_soundcloud = not query.strip().lower().startswith(("http://", "https://"))
+        player._apollo_soundcloud_tried = False
         status_message = await interaction.followup.send(
             f"⏳ Trying **{track.title}**…",
             wait=True,
@@ -354,13 +357,53 @@ def build_client(target):
                         )
                 return
 
+            if (
+                getattr(player, "_apollo_can_try_soundcloud", False)
+                and not getattr(player, "_apollo_soundcloud_tried", False)
+            ):
+                player._apollo_soundcloud_tried = True
+                try:
+                    soundcloud_tracks = await wavelink.Playable.search(
+                        player._apollo_search_query,
+                        source=wavelink.TrackSource.SoundCloud,
+                    )
+                except Exception:
+                    log.exception("SoundCloud fallback search failed")
+                    soundcloud_tracks = []
+
+                if soundcloud_tracks:
+                    next_track = soundcloud_tracks[0]
+                    player._apollo_fallback_tracks = list(soundcloud_tracks[1:6])
+                    player._apollo_attempted_encoded = next_track.encoded
+                    log.info("Trying SoundCloud fallback: title=%s", next_track.title)
+                    if message is not None:
+                        try:
+                            await message.edit(
+                                content=f"⚠️ YouTube results were unavailable. Trying SoundCloud: **{next_track.title}**…",
+                                embed=None,
+                                view=None,
+                            )
+                        except discord.HTTPException:
+                            log.exception("Could not update SoundCloud fallback status")
+                    try:
+                        await player.play(next_track)
+                    except Exception:
+                        log.exception("Could not start SoundCloud fallback")
+                        if message is not None:
+                            await message.edit(
+                                content="❌ Playback failed. Try a different song search or upload.",
+                                embed=None,
+                                view=None,
+                            )
+                    return
+
             if message is not None:
                 try:
-                    await message.edit(
-                        content="❌ YouTube rejected the available matches. Try a different search or upload.",
-                        embed=None,
-                        view=None,
-                    )
+                    if getattr(player, "_apollo_soundcloud_tried", False):
+                        content = "❌ YouTube and SoundCloud couldn't play a match. Try another search or upload."
+                    else:
+                        content = "❌ That upload couldn't be played. Try a different search or upload."
+                    await message.edit(content=content, embed=None, view=None)
                 except discord.HTTPException:
                     log.exception("Could not update playback failure status")
 
