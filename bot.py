@@ -167,13 +167,22 @@ async def play_query(interaction: discord.Interaction, query: str):
         elif player.channel != voice.channel:
             await player.move_to(voice.channel)
         track = tracks[0]
+        player._apollo_fallback_tracks = list(tracks[1:6])
+        player._apollo_attempted_encoded = track.encoded
+        player._apollo_requester = member
+        status_message = await interaction.followup.send(
+            f"⏳ Trying **{track.title}**…",
+            wait=True,
+        )
+        player._apollo_status_message = status_message
         await player.play(track)
-        await interaction.followup.send(embed=now_playing_embed(track, member), view=MusicControls())
     except Exception:
         log.exception("Play request failed")
-        await interaction.followup.send(
-            "Playback failed. Check the Lavalink connection and source plugins in the logs."
-        )
+        message = "Playback failed. Check the Lavalink connection and source plugins in the logs."
+        if "status_message" in locals() and status_message is not None:
+            await status_message.edit(content=message, embed=None, view=None)
+        else:
+            await interaction.followup.send(message)
 
 
 class ApolloPlayer(wavelink.Player):
@@ -286,6 +295,74 @@ def build_client(target):
 
         async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload):
             log.info("Lavalink node ready: %s", payload.node.identifier)
+
+        async def on_wavelink_track_start(self, payload: wavelink.TrackStartEventPayload):
+            player = payload.player
+            if not isinstance(player, ApolloPlayer):
+                return
+            if payload.track.encoded != getattr(player, "_apollo_attempted_encoded", None):
+                return
+            message = getattr(player, "_apollo_status_message", None)
+            if message is None:
+                return
+            try:
+                await message.edit(
+                    content=None,
+                    embed=now_playing_embed(
+                        payload.track,
+                        getattr(player, "_apollo_requester", None),
+                    ),
+                    view=MusicControls(),
+                )
+            except discord.HTTPException:
+                log.exception("Could not update the now-playing card")
+
+        async def on_wavelink_track_exception(self, payload: wavelink.TrackExceptionEventPayload):
+            player = payload.player
+            if not isinstance(player, ApolloPlayer):
+                return
+            if payload.track.encoded != getattr(player, "_apollo_attempted_encoded", None):
+                return
+
+            fallbacks = getattr(player, "_apollo_fallback_tracks", [])
+            message = getattr(player, "_apollo_status_message", None)
+            if fallbacks:
+                next_track = fallbacks.pop(0)
+                player._apollo_attempted_encoded = next_track.encoded
+                log.warning(
+                    "Track failed during playback; trying another search result: title=%s",
+                    next_track.title,
+                )
+                if message is not None:
+                    try:
+                        await message.edit(
+                            content=f"⚠️ Couldn't play that upload. Trying **{next_track.title}**…",
+                            embed=None,
+                            view=None,
+                        )
+                    except discord.HTTPException:
+                        log.exception("Could not update fallback status")
+                try:
+                    await player.play(next_track)
+                except Exception:
+                    log.exception("Could not start fallback search result")
+                    if message is not None:
+                        await message.edit(
+                            content="❌ Playback failed. Try a different song search or upload.",
+                            embed=None,
+                            view=None,
+                        )
+                return
+
+            if message is not None:
+                try:
+                    await message.edit(
+                        content="❌ YouTube rejected the available matches. Try a different search or upload.",
+                        embed=None,
+                        view=None,
+                    )
+                except discord.HTTPException:
+                    log.exception("Could not update playback failure status")
 
     client = Apollo(
         intents=intents,
