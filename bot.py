@@ -42,7 +42,7 @@ def lavalink_uri():
 
 def now_playing_embed(track, requester=None):
     embed = discord.Embed(
-        title="🔱 ASGARD APOLLO | NOW PLAYING",
+        title="🎶 VALHALLA | NOW PLAYING",
         description=f"**[{track.title}]({track.uri})**\n{getattr(track, 'author', 'Unknown artist')}",
         color=0x7C3AED,
     )
@@ -55,7 +55,7 @@ def now_playing_embed(track, requester=None):
         embed.add_field(name="Duration", value=f"{seconds // 60}:{seconds % 60:02d}", inline=True)
     if requester:
         embed.add_field(name="Requested by", value=requester.display_name, inline=True)
-    embed.set_footer(text="ASGARD • SOUND OF THE REALMS")
+    embed.set_footer(text="ASGARD APOLLO • MUSIC OF THE REALMS")
     return embed
 
 
