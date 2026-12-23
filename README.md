@@ -27,7 +27,19 @@ Apollo uses Wavelink 3.5.1 or later, a Lavalink client listed as DAVE-compatible
 - `/stop`: stop playback and leave voice
 - `/ping`, `/health`, `/version`: diagnostics
 
-The FadeHost Lavalink app must be configured with its web address on port 2333. Spotify support requires the LavaSrc plugin on the Lavalink app, with its Spotify source enabled and Spotify client credentials configured there. Configure a mirror provider such as YouTube for audio: Spotify supplies playlist/track metadata, while the mirror provider supplies playable audio. Apollo itself does not need Spotify credentials or a Spotify login. Keep the Spotify client secret in FadeHost's Environment settings, never in this repository or Railway's Apollo variables. Confirm the Lavalink startup log reports LavaSrc and the Spotify source before testing. Spotify-generated mixes may also require LavaSrc's anonymous token endpoint configuration.
+The FadeHost Lavalink app must be configured with its web address on port 2333. Spotify support requires LavaSrc on that Lavalink app. Add LavaSrc 4.8.3 using an unused plugin index (the examples below use index 1, after the YouTube plugin at index 0):
+
+```text
+LAVALINK_PLUGINS_1_DEPENDENCY=com.github.topi314.lavasrc:lavasrc-plugin:4.8.3
+LAVALINK_PLUGINS_1_REPOSITORY=https://maven.lavalink.dev/releases
+PLUGINS_LAVASRC_SOURCES_SPOTIFY=true
+PLUGINS_LAVASRC_SPOTIFY_CLIENT_ID=<Spotify app client ID>
+PLUGINS_LAVASRC_SPOTIFY_CLIENT_SECRET=<Spotify app client secret>
+PLUGINS_LAVASRC_PROVIDERS_0=ytsearch:"%ISRC%"
+PLUGINS_LAVASRC_PROVIDERS_1=ytsearch:%QUERY%
+```
+
+Create a Spotify developer app to get the client ID and secret, and add these variables only to FadeHost's Environment page. Spotify supplies track/playlist metadata; YouTube is the mirror source that supplies playable audio. Apollo itself does not need a Spotify login or Spotify credentials. Confirm Lavalink's startup log reports LavaSrc and Spotify before testing. Spotify-generated mixes may additionally need LavaSrc's custom anonymous-token endpoint.
 
 ## Tests
 
