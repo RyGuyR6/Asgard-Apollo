@@ -1,6 +1,6 @@
 # Asgard Apollo
 
-Private Discord music bot. Phase 1 includes gateway diagnostics and basic Lavalink playback.
+Private Discord music bot for Lavalink playback, YouTube search, and Spotify link/playlist playback.
 
 ## Deploy on Railway
 
@@ -19,7 +19,7 @@ Apollo uses Wavelink 3.5.1 or later, a Lavalink client listed as DAVE-compatible
 
 - Create a dedicated `#music` text channel under The Longhouse.
 - Run `/music-panel` in `#music` to post the persistent music card and controls (requires Manage Server).
-- Join any voice channel, including a Guardian-created temporary room, then use the panel's Play button or `/play query`; Apollo joins or moves to the voice channel you're currently in.
+- Join any voice channel, including a Guardian-created temporary room, then press the panel's **Play** button or use `/play`. Search for a song or paste a YouTube/Spotify track, album, or playlist URL. Spotify playlist tracks are queued and played in order (up to 100 per request).
 - The now-playing embed includes track artwork and persistent Play, Pause, Resume, Skip, and Stop buttons.
 - Apollo can play in one voice channel per server at a time.
 - `/skip`: stop the current track
@@ -27,7 +27,19 @@ Apollo uses Wavelink 3.5.1 or later, a Lavalink client listed as DAVE-compatible
 - `/stop`: stop playback and leave voice
 - `/ping`, `/health`, `/version`: diagnostics
 
-The FadeHost Lavalink app must be configured with its web address on port 2333. LavaSrc is configured on the Lavalink host, not in Apollo's Python dependencies. FadeHost has not tested LavaSrc; inspect its startup log if the plugin does not load.
+The FadeHost Lavalink app must be configured with its web address on port 2333. Spotify support requires LavaSrc on that Lavalink app. Add LavaSrc 4.8.3 using an unused plugin index (the examples below use index 1, after the YouTube plugin at index 0):
+
+```text
+LAVALINK_PLUGINS_1_DEPENDENCY=com.github.topi314.lavasrc:lavasrc-plugin:4.8.3
+LAVALINK_PLUGINS_1_REPOSITORY=https://maven.lavalink.dev/releases
+PLUGINS_LAVASRC_SOURCES_SPOTIFY=true
+PLUGINS_LAVASRC_SPOTIFY_CLIENT_ID=<Spotify app client ID>
+PLUGINS_LAVASRC_SPOTIFY_CLIENT_SECRET=<Spotify app client secret>
+PLUGINS_LAVASRC_PROVIDERS_0=ytsearch:"%ISRC%"
+PLUGINS_LAVASRC_PROVIDERS_1=ytsearch:%QUERY%
+```
+
+Create a Spotify developer app to get the client ID and secret, and add these variables only to FadeHost's Environment page. Spotify supplies track/playlist metadata; YouTube is the mirror source that supplies playable audio. Apollo itself does not need a Spotify login or Spotify credentials. Confirm Lavalink's startup log reports LavaSrc and Spotify before testing. Spotify-generated mixes may additionally need LavaSrc's custom anonymous-token endpoint.
 
 ## Tests
 
