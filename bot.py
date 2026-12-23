@@ -8,7 +8,7 @@ import discord
 import wavelink
 from discord import app_commands
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 COLOR = 0x243B70
 
 logging.basicConfig(
@@ -459,6 +459,31 @@ class ApolloPlayer(wavelink.Player):
             self._connected = True
             self._connection_event.set()
 
+async def recover_lavalink_transport(node):
+    """Reconnect a stale transport without closing the node or its active players."""
+    websocket = getattr(node, "_websocket", None)
+    socket_open = websocket is not None and websocket.is_connected()
+    if node.status is wavelink.NodeStatus.CONNECTING:
+        return False
+    if node.status is wavelink.NodeStatus.CONNECTED and socket_open:
+        return False
+
+    log.warning(
+        "Lavalink transport is stale: status=%s websocket_open=%s players=%s session_present=%s; reconnecting",
+        node.status, socket_open, len(node.players), bool(node.session_id),
+    )
+    if node.status is wavelink.NodeStatus.DISCONNECTED:
+        await wavelink.Pool.reconnect()
+    elif websocket is not None:
+        # Wavelink's Websocket.connect sends the retained Session-Id header.
+        # Node.close instead disconnects all players and clears the session ID.
+        await websocket.connect()
+    else:
+        # A missing transport can be recreated without destroying player state.
+        await node._connect(client=None)
+    return True
+
+
 def build_client(target):
     guild = discord.Object(id=target)
     started = time.monotonic()
@@ -475,6 +500,8 @@ def build_client(target):
                 uri=lavalink_uri(),
                 password=password,
                 identifier="fadehost",
+                heartbeat=10.0,
+                resume_timeout=180,
             )
             await wavelink.Pool.connect(nodes=[node], client=self)
             self._lavalink_watchdog_task = asyncio.create_task(self._watch_lavalink_node(node))
@@ -486,27 +513,14 @@ def build_client(target):
             log.info("Apollo ready as %s", self.user)
 
         async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload):
-            log.info("Lavalink node ready: %s", payload.node.identifier)
+            log.info("Lavalink node ready: %s resumed=%s players=%s", payload.node.identifier, payload.resumed, len(payload.node.players))
 
         async def _watch_lavalink_node(self, node: wavelink.Node):
             """Recover if the Lavalink socket dies without updating Wavelink's status."""
             while not self.is_closed():
                 await asyncio.sleep(10)
-                websocket = getattr(node, "_websocket", None)
-                socket_open = websocket is not None and websocket.is_connected()
-                if node.status is wavelink.NodeStatus.CONNECTING:
-                    continue
-                if node.status is wavelink.NodeStatus.CONNECTED and socket_open:
-                    continue
-
-                log.warning(
-                    "Lavalink transport is stale: status=%s websocket_open=%s; reconnecting",
-                    node.status,
-                    socket_open,
-                )
                 try:
-                    await node.close()
-                    await wavelink.Pool.reconnect()
+                    await recover_lavalink_transport(node)
                 except Exception:
                     log.exception("Lavalink watchdog reconnect failed")
 
