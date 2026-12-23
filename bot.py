@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import time
@@ -373,6 +374,7 @@ def build_client(target):
                 identifier="fadehost",
             )
             await wavelink.Pool.connect(nodes=[node], client=self)
+            self._lavalink_watchdog_task = asyncio.create_task(self._watch_lavalink_node(node))
             log.info("Connecting to Lavalink at %s", lavalink_uri())
             await tree.sync(guild=guild)
             self.add_view(MusicControls())
@@ -382,6 +384,28 @@ def build_client(target):
 
         async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload):
             log.info("Lavalink node ready: %s", payload.node.identifier)
+
+        async def _watch_lavalink_node(self, node: wavelink.Node):
+            """Recover if the Lavalink socket dies without updating Wavelink's status."""
+            while not self.is_closed():
+                await asyncio.sleep(10)
+                websocket = getattr(node, "_websocket", None)
+                socket_open = websocket is not None and websocket.is_connected()
+                if node.status is wavelink.NodeStatus.CONNECTING:
+                    continue
+                if node.status is wavelink.NodeStatus.CONNECTED and socket_open:
+                    continue
+
+                log.warning(
+                    "Lavalink transport is stale: status=%s websocket_open=%s; reconnecting",
+                    node.status,
+                    socket_open,
+                )
+                try:
+                    await node.close()
+                    await wavelink.Pool.reconnect()
+                except Exception:
+                    log.exception("Lavalink watchdog reconnect failed")
 
         async def on_wavelink_track_start(self, payload: wavelink.TrackStartEventPayload):
             player = payload.player
