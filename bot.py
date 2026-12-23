@@ -63,7 +63,7 @@ def now_playing_embed(track, requester=None):
 def music_panel_embed(avatar_url=None):
     embed = discord.Embed(
         title="🔱 THE LONGHOUSE | MUSIC CONTROLS",
-        description="Join any voice room—including a temporary room—then press **Play** and enter a song or search.",
+        description="Join any voice room—including a temporary room—then press **Play** and enter a song, search, or Spotify playlist link.",
         color=0x7C3AED,
     )
     embed.add_field(
@@ -140,9 +140,9 @@ async def finish_failed_playback(player):
     if message is None:
         return
     if getattr(player, "_apollo_soundcloud_tried", False):
-        content = "❌ YouTube and SoundCloud couldn't play a match. Try another search or upload."
+        content = "❌ YouTube and SoundCloud couldn't play a match. Try another search or link."
     else:
-        content = "❌ The available matches couldn't be played. Try another search or upload."
+        content = "❌ Apollo couldn't play the available matches. Try another link or check the Lavalink source setup."
     try:
         await message.edit(content=content, embed=None, view=None)
     except discord.HTTPException:
@@ -151,8 +151,8 @@ async def finish_failed_playback(player):
 
 class PlayModal(discord.ui.Modal, title="Play music in the Longhouse"):
     query = discord.ui.TextInput(
-        label="Song, artist, or supported URL",
-        placeholder="Search or paste a track link",
+        label="Song, artist, or Spotify playlist link",
+        placeholder="Search or paste a YouTube/Spotify link",
         max_length=200,
     )
 
@@ -191,6 +191,7 @@ class MusicControls(discord.ui.View):
                 await player.stop()
                 message = "⏭️ Track skipped."
             else:
+                player._apollo_playlist_remaining = []
                 await player.disconnect()
                 message = "⏹️ Playback stopped; Apollo left voice."
             await interaction.followup.send(message, ephemeral=True)
@@ -219,6 +220,28 @@ class MusicControls(discord.ui.View):
         await self._control(interaction, "stop")
 
 
+async def start_next_playlist_track(player):
+    """Start the next playlist item, skipping immediate Lavalink failures."""
+    remaining = getattr(player, "_apollo_playlist_remaining", [])
+    status_message = getattr(player, "_apollo_status_message", None)
+    while remaining:
+        track = remaining.pop(0)
+        player._apollo_attempted_encoded = track.encoded
+        player._apollo_fallback_tracks = []
+        if status_message is not None:
+            try:
+                await status_message.edit(content=f"⏳ Starting **{track.title}**…", embed=None, view=None)
+            except discord.HTTPException:
+                log.exception("Could not update playlist playback status")
+        try:
+            await player.play(track)
+            log.info("Started queued playlist track: title=%s remaining=%s", track.title, len(remaining))
+            return True
+        except Exception:
+            log.exception("Lavalink immediately rejected playlist track: title=%s", track.title)
+    return False
+
+
 async def play_query(interaction: discord.Interaction, query: str):
     guild = interaction.guild
     member = interaction.user
@@ -232,32 +255,45 @@ async def play_query(interaction: discord.Interaction, query: str):
     try:
         tracks = await wavelink.Playable.search(query)
         if not tracks:
-            await interaction.followup.send("I couldn't find a playable track.")
+            await interaction.followup.send("I couldn't find playable tracks. Check the playlist link and Lavalink source setup.")
+            return
+        is_playlist = isinstance(tracks, wavelink.Playlist)
+        playlist_name = tracks.name if is_playlist else None
+        playlist_tracks = list(tracks.tracks) if is_playlist else list(tracks)
+        if is_playlist and len(playlist_tracks) > 100:
+            playlist_tracks = playlist_tracks[:100]
+        if not playlist_tracks:
+            await interaction.followup.send("That playlist did not contain any playable tracks.")
             return
         player = guild.voice_client
         if player is None:
             player = await voice.channel.connect(cls=ApolloPlayer)
         elif player.channel != voice.channel:
             await player.move_to(voice.channel)
-        track = tracks[0]
-        player._apollo_fallback_tracks = list(tracks[1:6])
+        track = playlist_tracks[0]
+        player._apollo_playlist_remaining = playlist_tracks[1:] if is_playlist else []
+        player._apollo_fallback_tracks = [] if is_playlist else list(playlist_tracks[1:6])
         player._apollo_attempted_encoded = track.encoded
         player._apollo_requester = member
         player._apollo_search_query = query
-        player._apollo_can_try_soundcloud = not query.strip().lower().startswith(("http://", "https://"))
+        player._apollo_can_try_soundcloud = not is_playlist and not query.strip().lower().startswith(("http://", "https://"))
         player._apollo_soundcloud_tried = False
-        status_message = await interaction.followup.send(
-            f"⏳ Trying **{track.title}**…",
-            wait=True,
-        )
+        if is_playlist:
+            truncation_note = " (first 100 tracks)" if len(tracks.tracks) > len(playlist_tracks) else ""
+            status_text = f"⏳ Starting Spotify playlist **{playlist_name}** — {len(playlist_tracks)} tracks{truncation_note}…"
+        else:
+            status_text = f"⏳ Trying **{track.title}**…"
+        status_message = await interaction.followup.send(status_text, wait=True)
         player._apollo_status_message = status_message
         started = await start_candidate_queue(
             player,
-            list(tracks[:6]),
+            [track] if is_playlist else playlist_tracks[:6],
             status_message,
             "⏳ Trying",
         )
-        if not started:
+        if not started and is_playlist:
+            started = await start_next_playlist_track(player)
+        if not started and not is_playlist:
             started = await start_soundcloud_fallback(player)
         if not started:
             await finish_failed_playback(player)
@@ -452,7 +488,19 @@ def build_client(target):
             if await start_soundcloud_fallback(player):
                 return
 
+            if await start_next_playlist_track(player):
+                return
             await finish_failed_playback(player)
+
+        async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload):
+            player = payload.player
+            if not isinstance(player, ApolloPlayer):
+                return
+            if payload.reason.lower() not in {"finished", "stopped"}:
+                return
+            if await start_next_playlist_track(player):
+                return
+            player._apollo_playlist_remaining = []
 
     client = Apollo(
         intents=intents,
@@ -490,8 +538,8 @@ def build_client(target):
             view=MusicControls(),
         )
 
-    @tree.command(name="play", description="Play a track or search for one", guild=guild)
-    @app_commands.describe(query="A track name or supported URL")
+    @tree.command(name="play", description="Play music or a Spotify playlist", guild=guild)
+    @app_commands.describe(query="A song search or YouTube/Spotify track, album, or playlist link")
     async def play(interaction: discord.Interaction, query: str):
         await play_query(interaction, query)
 
@@ -528,6 +576,7 @@ def build_client(target):
         if not isinstance(player, wavelink.Player):
             await interaction.response.send_message("I'm not in a voice channel.", ephemeral=True)
             return
+        player._apollo_playlist_remaining = []
         await player.disconnect()
         await interaction.response.send_message("⏹️ Stopped and disconnected.")
 
