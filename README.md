@@ -1,6 +1,6 @@
 # Asgard Apollo
 
-Private Discord music bot. Phase 1 includes gateway diagnostics and basic Lavalink playback.
+Private Discord music bot for Lavalink playback, YouTube search, and Spotify link/playlist playback.
 
 ## Deploy on Railway
 
@@ -19,7 +19,7 @@ Apollo uses Wavelink 3.5.1 or later, a Lavalink client listed as DAVE-compatible
 
 - Create a dedicated `#music` text channel under The Longhouse.
 - Run `/music-panel` in `#music` to post the persistent music card and controls (requires Manage Server).
-- Join any voice channel, including a Guardian-created temporary room, then use the panel's Play button or `/play query`; Apollo joins or moves to the voice channel you're currently in.
+- Join any voice channel, including a Guardian-created temporary room, then press the panel's **Play** button or use `/play`. Search for a song or paste a YouTube/Spotify track, album, or playlist URL. Spotify playlist tracks are queued and played in order (up to 100 per request).
 - The now-playing embed includes track artwork and persistent Play, Pause, Resume, Skip, and Stop buttons.
 - Apollo can play in one voice channel per server at a time.
 - `/skip`: stop the current track
@@ -27,7 +27,7 @@ Apollo uses Wavelink 3.5.1 or later, a Lavalink client listed as DAVE-compatible
 - `/stop`: stop playback and leave voice
 - `/ping`, `/health`, `/version`: diagnostics
 
-The FadeHost Lavalink app must be configured with its web address on port 2333. LavaSrc is configured on the Lavalink host, not in Apollo's Python dependencies. FadeHost has not tested LavaSrc; inspect its startup log if the plugin does not load.
+The FadeHost Lavalink app must be configured with its web address on port 2333. Spotify support requires the LavaSrc plugin on the Lavalink app, with its Spotify source enabled and Spotify client credentials configured there. Configure a mirror provider such as YouTube for audio: Spotify supplies playlist/track metadata, while the mirror provider supplies playable audio. Apollo itself does not need Spotify credentials or a Spotify login. Keep the Spotify client secret in FadeHost's Environment settings, never in this repository or Railway's Apollo variables. Confirm the Lavalink startup log reports LavaSrc and the Spotify source before testing. Spotify-generated mixes may also require LavaSrc's anonymous token endpoint configuration.
 
 ## Tests
 
