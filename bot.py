@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import random
 import time
 from urllib.parse import urlsplit
 
@@ -8,7 +9,7 @@ import discord
 import wavelink
 from discord import app_commands
 
-VERSION = "0.2.2"
+VERSION = "0.3.0"
 COLOR = 0x243B70
 
 logging.basicConfig(
@@ -69,7 +70,7 @@ def music_panel_embed(avatar_url=None):
     )
     embed.add_field(
         name="🎧 Playback",
-        value="Apollo joins the voice channel you're in. Use the buttons below to pause, resume, skip, or stop.",
+        value="Apollo joins the voice channel you're in. Use the buttons below to pause, resume, skip, shuffle, repeat, view the queue, or stop.",
         inline=False,
     )
     if avatar_url:
@@ -162,6 +163,62 @@ class PlayModal(discord.ui.Modal, title="Play music in the Longhouse"):
         await play_query(interaction, str(self.query))
 
 
+def shuffle_remaining(player):
+    """Shuffle only pending playlist tracks, never the current track."""
+    remaining = getattr(player, "_apollo_playlist_remaining", [])
+    if len(remaining) < 2:
+        return "Not enough upcoming songs to shuffle."
+    random.shuffle(remaining)
+    return f"🔀 Shuffled {len(remaining)} upcoming songs. The current song continues."
+
+
+def cycle_repeat(player):
+    """Cycle repeat modes; single-track requests do not offer playlist repeat."""
+    if not player.current:
+        return "Nothing is playing."
+    modes = ("off", "track", "playlist") if getattr(player, "_apollo_playlist_original", []) else ("off", "track")
+    mode = getattr(player, "_apollo_repeat_mode", "off")
+    mode = modes[(modes.index(mode) + 1) % len(modes)] if mode in modes else "off"
+    player._apollo_repeat_mode = mode
+    return {"off": "🔁 Repeat off.", "track": "🔂 Repeating the current song.", "playlist": "🔁 Repeating the entire playlist."}[mode]
+
+
+def queue_summary(player):
+    current = player.current
+    remaining = getattr(player, "_apollo_playlist_remaining", [])
+    mode = getattr(player, "_apollo_repeat_mode", "off")
+    def name(track):
+        return discord.utils.escape_markdown(str(track.title).replace("\n", " ")[:85])
+    lines = ["**🎶 Apollo Queue**", f"Now playing: {name(current) if current else 'Nothing'}",
+             f"Repeat: {mode.title()}", f"Upcoming: {len(remaining)}"]
+    for index, track in enumerate(remaining[:10], 1):
+        lines.append(f"{index}. {name(track)}")
+    if len(remaining) > 10:
+        lines.append(f"… and {len(remaining) - 10} more")
+    return "\n".join(lines)
+
+
+def clear_playlist(player):
+    player._apollo_playlist_remaining = []
+    player._apollo_playlist_original = []
+    player._apollo_repeat_mode = "off"
+    player._apollo_fallback_tracks = []
+    player._apollo_attempted_encoded = None
+
+
+def prepare_next_track(player, ended_track, reason):
+    """Apply repeat only to a natural finish or explicit skip, never failed audio."""
+    remaining = getattr(player, "_apollo_playlist_remaining", [])
+    mode = getattr(player, "_apollo_repeat_mode", "off")
+    if reason not in {"finished", "stopped"}:
+        return
+    if reason == "finished" and mode == "track":
+        remaining.insert(0, ended_track)
+    elif not remaining and mode == "playlist":
+        remaining.extend(getattr(player, "_apollo_playlist_original", []))
+    player._apollo_playlist_remaining = remaining
+
+
 class MusicControls(discord.ui.View):
     """Persistent controls attached to Apollo now-playing messages."""
 
@@ -192,32 +249,52 @@ class MusicControls(discord.ui.View):
                     return await interaction.followup.send("Nothing is playing.", ephemeral=True)
                 await player.stop()
                 message = "⏭️ Track skipped."
-            else:
-                player._apollo_playlist_remaining = []
+            elif action == "shuffle":
+                message = shuffle_remaining(player)
+            elif action == "repeat":
+                message = cycle_repeat(player)
+            elif action == "queue":
+                message = queue_summary(player)
+            elif action == "stop":
+                clear_playlist(player)
                 await player.disconnect()
                 message = "⏹️ Playback stopped; Apollo left voice."
+            else:
+                return await interaction.followup.send("Unknown music control.", ephemeral=True)
             await interaction.followup.send(message, ephemeral=True)
         except Exception:
             log.exception("Music control failed: action=%s guild=%s", action, guild.id)
             await interaction.followup.send("Apollo couldn't apply that control. Check the bot logs.", ephemeral=True)
 
-    @discord.ui.button(label="Play", emoji="🎶", style=discord.ButtonStyle.primary, custom_id="apollo:music:play")
+    @discord.ui.button(label="Play", emoji="🎶", style=discord.ButtonStyle.primary, custom_id="apollo:music:play", row=0)
     async def play_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(PlayModal())
 
-    @discord.ui.button(label="Pause", emoji="⏸️", style=discord.ButtonStyle.secondary, custom_id="apollo:music:pause")
+    @discord.ui.button(label="Pause", emoji="⏸️", style=discord.ButtonStyle.secondary, custom_id="apollo:music:pause", row=0)
     async def pause_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._control(interaction, "pause")
 
-    @discord.ui.button(label="Resume", emoji="▶️", style=discord.ButtonStyle.success, custom_id="apollo:music:resume")
+    @discord.ui.button(label="Resume", emoji="▶️", style=discord.ButtonStyle.success, custom_id="apollo:music:resume", row=0)
     async def resume_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._control(interaction, "resume")
 
-    @discord.ui.button(label="Skip", emoji="⏭️", style=discord.ButtonStyle.primary, custom_id="apollo:music:skip")
+    @discord.ui.button(label="Skip", emoji="⏭️", style=discord.ButtonStyle.primary, custom_id="apollo:music:skip", row=1)
     async def skip_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._control(interaction, "skip")
 
-    @discord.ui.button(label="Stop", emoji="⏹️", style=discord.ButtonStyle.danger, custom_id="apollo:music:stop")
+    @discord.ui.button(label="Shuffle", emoji="🔀", style=discord.ButtonStyle.primary, custom_id="apollo:music:shuffle", row=1)
+    async def shuffle_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._control(interaction, "shuffle")
+
+    @discord.ui.button(label="Repeat", emoji="🔁", style=discord.ButtonStyle.secondary, custom_id="apollo:music:repeat", row=1)
+    async def repeat_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._control(interaction, "repeat")
+
+    @discord.ui.button(label="Queue", emoji="📋", style=discord.ButtonStyle.secondary, custom_id="apollo:music:queue", row=2)
+    async def queue_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._control(interaction, "queue")
+
+    @discord.ui.button(label="Stop", emoji="⏹️", style=discord.ButtonStyle.danger, custom_id="apollo:music:stop", row=2)
     async def stop_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._control(interaction, "stop")
 
@@ -335,6 +412,8 @@ async def play_query(interaction: discord.Interaction, query: str):
             await player.move_to(voice.channel)
         track = playlist_tracks[0]
         player._apollo_playlist_remaining = playlist_tracks[1:] if is_playlist else []
+        player._apollo_playlist_original = list(playlist_tracks) if is_playlist else []
+        player._apollo_repeat_mode = "off"
         player._apollo_fallback_tracks = [] if is_playlist else list(playlist_tracks[1:6])
         player._apollo_attempted_encoded = track.encoded
         player._apollo_requester = member
@@ -363,6 +442,7 @@ async def play_query(interaction: discord.Interaction, query: str):
         if not started and not is_playlist:
             started = await start_soundcloud_fallback(player)
         if not started:
+            clear_playlist(player)
             await finish_failed_playback(player)
     except Exception:
         log.exception("Play request failed")
@@ -571,17 +651,22 @@ def build_client(target):
 
             if await start_next_playlist_track(player):
                 return
+            clear_playlist(player)
             await finish_failed_playback(player)
 
         async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload):
             player = payload.player
             if not isinstance(player, ApolloPlayer):
                 return
-            if payload.reason.lower() not in {"finished", "stopped"}:
+            reason = payload.reason.lower()
+            if reason not in {"finished", "stopped"}:
                 return
+            if payload.track.encoded != getattr(player, "_apollo_attempted_encoded", None):
+                return
+            prepare_next_track(player, payload.track, reason)
             if await start_next_playlist_track(player):
                 return
-            player._apollo_playlist_remaining = []
+            clear_playlist(player)
 
     client = Apollo(
         intents=intents,
@@ -657,7 +742,7 @@ def build_client(target):
         if not isinstance(player, wavelink.Player):
             await interaction.response.send_message("I'm not in a voice channel.", ephemeral=True)
             return
-        player._apollo_playlist_remaining = []
+        clear_playlist(player)
         await player.disconnect()
         await interaction.response.send_message("⏹️ Stopped and disconnected.")
 
