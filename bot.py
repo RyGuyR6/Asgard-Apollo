@@ -2,12 +2,13 @@ import asyncio
 import logging
 import os
 import time
+from urllib.parse import urlsplit
 
 import discord
 import wavelink
 from discord import app_commands
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 COLOR = 0x243B70
 
 logging.basicConfig(
@@ -151,9 +152,10 @@ async def finish_failed_playback(player):
 
 class PlayModal(discord.ui.Modal, title="Play music in the Longhouse"):
     query = discord.ui.TextInput(
-        label="Song, artist, or Spotify playlist link",
-        placeholder="Search or paste a YouTube/Spotify link",
-        max_length=200,
+        label="Song, playlist, or Spotify track links",
+        placeholder="Search or paste links (one track per line for a manual playlist)",
+        style=discord.TextStyle.paragraph,
+        max_length=4000,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -242,6 +244,43 @@ async def start_next_playlist_track(player):
     return False
 
 
+def spotify_url_kind(query):
+    """Recognize Spotify links without inspecting or logging share tokens."""
+    try:
+        url = urlsplit(query.strip())
+    except ValueError:
+        return None, None
+    if url.scheme not in {"https", "http"} or url.hostname != "open.spotify.com":
+        return None, None
+    parts = url.path.strip("/").split("/")
+    if len(parts) == 2 and parts[0] in {"track", "album", "playlist"}:
+        return parts[0], parts[1]
+    return None, None
+
+
+async def resolve_play_request(query):
+    """Return (playlist_name, tracks, skipped_count) for one or many links."""
+    lines = [line.strip() for line in query.splitlines() if line.strip()]
+    if len(lines) > 1:
+        if len(lines) > 100 or any(spotify_url_kind(line)[0] != "track" for line in lines):
+            raise ValueError("For a manual playlist, paste up to 100 individual Spotify track links, one per line.")
+        resolved = []
+        for line in lines:
+            try:
+                result = await wavelink.Playable.search(line)
+                if result and not isinstance(result, wavelink.Playlist):
+                    resolved.append(result[0])
+                else:
+                    log.warning("Manual playlist item returned no track")
+            except wavelink.LavalinkLoadException:
+                log.warning("Manual playlist item failed to load")
+        return "Manual Spotify playlist", resolved, len(lines) - len(resolved)
+    result = await wavelink.Playable.search(query.strip())
+    if isinstance(result, wavelink.Playlist):
+        return result.name, list(result.tracks), 0
+    return None, list(result or []), 0
+
+
 async def play_query(interaction: discord.Interaction, query: str):
     guild = interaction.guild
     member = interaction.user
@@ -253,18 +292,42 @@ async def play_query(interaction: discord.Interaction, query: str):
 
     await interaction.response.defer()
     try:
-        tracks = await wavelink.Playable.search(query)
-        if not tracks:
-            await interaction.followup.send("I couldn't find playable tracks. Check the playlist link and Lavalink source setup.")
+        kind, spotify_id = spotify_url_kind(query)
+        log.info("Play request received: guild=%s kind=%s", guild.id, kind or "search/link")
+        try:
+            playlist_name, playlist_tracks, skipped = await resolve_play_request(query)
+        except ValueError as exc:
+            await interaction.followup.send(str(exc))
             return
-        is_playlist = isinstance(tracks, wavelink.Playlist)
-        playlist_name = tracks.name if is_playlist else None
-        playlist_tracks = list(tracks.tracks) if is_playlist else list(tracks)
-        if is_playlist and len(playlist_tracks) > 100:
-            playlist_tracks = playlist_tracks[:100]
+        except wavelink.LavalinkLoadException:
+            if kind == "playlist":
+                log.exception("Spotify playlist lookup failed: guild=%s", guild.id)
+                if spotify_id.startswith("37i9dQZ"):
+                    message = "Spotify restricts access to its generated playlists. Try an accessible user playlist or paste individual Spotify track links, one per line."
+                else:
+                    message = "Spotify playlist lookup failed. Try individual Spotify track links, one per line."
+                await interaction.followup.send(message)
+                return
+            raise
+        is_playlist = playlist_name is not None
+        returned_count = len(playlist_tracks)
+        log.info(
+            "Play request resolved: guild=%s playlist=%s tracks=%s skipped=%s",
+            guild.id, playlist_name, returned_count, skipped,
+        )
         if not playlist_tracks:
-            await interaction.followup.send("That playlist did not contain any playable tracks.")
+            if is_playlist or kind == "playlist":
+                await interaction.followup.send(
+                    "Lavalink returned no playable songs for this playlist. "
+                    "Spotify/LavaSrc may have returned an empty track list. "
+                    "Try pasting individual Spotify track links, one per line."
+                )
+            else:
+                await interaction.followup.send("I couldn't find playable tracks. Check the link and Lavalink source setup.")
             return
+        if is_playlist:
+            playlist_tracks = playlist_tracks[:100]
+        log.info("Connecting or reusing voice: guild=%s channel=%s", guild.id, voice.channel.id)
         player = guild.voice_client
         if player is None:
             player = await voice.channel.connect(cls=ApolloPlayer)
@@ -279,12 +342,16 @@ async def play_query(interaction: discord.Interaction, query: str):
         player._apollo_can_try_soundcloud = not is_playlist and not query.strip().lower().startswith(("http://", "https://"))
         player._apollo_soundcloud_tried = False
         if is_playlist:
-            truncation_note = " (first 100 tracks)" if len(tracks.tracks) > len(playlist_tracks) else ""
-            status_text = f"⏳ Starting Spotify playlist **{playlist_name}** — {len(playlist_tracks)} tracks{truncation_note}…"
+            truncation_note = " (first 100 tracks)" if returned_count > len(playlist_tracks) else ""
+            if skipped:
+                truncation_note += f" ({skipped} unavailable links skipped)"
+            status_text = f"⏳ Starting playlist **{playlist_name}** — {len(playlist_tracks)} tracks{truncation_note}…"
         else:
             status_text = f"⏳ Trying **{track.title}**…"
         status_message = await interaction.followup.send(status_text, wait=True)
         player._apollo_status_message = status_message
+        if is_playlist:
+            log.info("Starting playlist queue: guild=%s tracks=%s remaining=%s", guild.id, len(playlist_tracks), len(player._apollo_playlist_remaining))
         started = await start_candidate_queue(
             player,
             [track] if is_playlist else playlist_tracks[:6],
