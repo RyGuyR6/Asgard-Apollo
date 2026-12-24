@@ -9,7 +9,7 @@ import discord
 import wavelink
 from discord import app_commands
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 COLOR = 0x243B70
 
 logging.basicConfig(
@@ -239,7 +239,7 @@ async def hold_playlist(player, reason):
         try:
             await message.edit(content=f"⚠️ Playback interrupted: {reason}. "
                                f"The interrupted track and {remaining} upcoming tracks are retained in memory. "
-                               "Use Queue to inspect them or Stop to clear.", embed=None, view=MusicControls())
+                               "Use Skip to move past the interrupted item, Queue to inspect, or Stop to clear.", embed=None, view=MusicControls())
         except discord.HTTPException:
             log.exception("Could not publish playlist interruption")
     return True
@@ -313,10 +313,7 @@ class MusicControls(discord.ui.View):
                 await player.pause(False)
                 message = "▶️ Playback resumed."
             elif action == "skip":
-                if not player.current:
-                    return await interaction.followup.send("Nothing is playing.", ephemeral=True)
-                await player.stop()
-                message = "⏭️ Track skipped."
+                message = await skip_current_track(player)
             elif action == "shuffle":
                 message = shuffle_remaining(player)
             elif action == "repeat":
@@ -368,7 +365,7 @@ class MusicControls(discord.ui.View):
 
 
 async def start_next_playlist_track(player):
-    """Start the next playlist item, skipping immediate Lavalink failures."""
+    """Start the next playlist item, retaining the queue on a failure."""
     remaining = getattr(player, "_apollo_playlist_remaining", [])
     status_message = getattr(player, "_apollo_status_message", None)
     while remaining:
@@ -389,6 +386,44 @@ async def start_next_playlist_track(player):
             # A held queue is handled, not exhausted. Do not consume more tracks.
             return await hold_playlist(player, "Lavalink rejected the playback request")
     return False
+
+
+async def skip_current_track(player):
+    """Advance the existing queue on an explicit skip, not on a stopped event."""
+    if getattr(player, "_apollo_skip_busy", False):
+        return "A skip is already in progress."
+    held = getattr(player, "_apollo_held_track", None)
+    current = getattr(player, "_apollo_attempt_track", None) or player.current
+    if held is None and current is None:
+        return "Nothing is playing."
+    player._apollo_skip_busy = True
+    try:
+        # Repeat-track must not replay a manually skipped item. Playlist repeat
+        # may wrap the queue on an explicit skip, except after source failures.
+        if held is None:
+            prepare_next_track(player, current, "stopped")
+        remaining = getattr(player, "_apollo_playlist_remaining", [])
+        log.info("Explicit skip: held=%s remaining=%s", held is not None, len(remaining))
+        if remaining:
+            # Replacing a track avoids the stop/end event race. The normal
+            # queue helper handles the replacement and source errors.
+            await start_next_playlist_track(player)
+            if getattr(player, "_apollo_held_track", None) is not None:
+                return "⚠️ Skipped, but the next item is unavailable. The queue is retained."
+            return "⏭️ Skipped. Loading the next queued item."
+        # No next item: stop the existing track and clear the queue only after
+        # the stop request succeeds. Ignore the stopped event in the handler.
+        await player.skip(force=True)
+        clear_playlist(player)
+        message = getattr(player, "_apollo_status_message", None)
+        if message is not None:
+            try:
+                await message.edit(content="⏭️ Skipped. Queue is empty.", embed=None, view=MusicControls())
+            except discord.HTTPException:
+                log.exception("Could not update empty queue status")
+        return "⏭️ Skipped. Queue is empty."
+    finally:
+        player._apollo_skip_busy = False
 
 
 def spotify_url_kind(query):
@@ -764,7 +799,9 @@ def build_client(target):
             if reason == "loadfailed":
                 await hold_playlist(player, "The audio source could not load")
                 return
-            if reason not in {"finished", "stopped"}:
+            # Explicit skips advance synchronously; stopped/replaced events
+            # must not advance the queue again.
+            if reason != "finished" or getattr(player, "_apollo_skip_busy", False):
                 return
             prepare_next_track(player, payload.track, reason)
             if await start_next_playlist_track(player):
@@ -815,11 +852,20 @@ def build_client(target):
     @tree.command(name="skip", description="Skip the current track", guild=guild)
     async def skip(interaction: discord.Interaction):
         player = interaction.guild.voice_client if interaction.guild else None
-        if not isinstance(player, wavelink.Player) or not player.current:
+        if not isinstance(player, wavelink.Player):
             await interaction.response.send_message("Nothing is playing.", ephemeral=True)
             return
-        await player.stop()
-        await interaction.response.send_message("⏭️ Skipped.")
+        member_voice = getattr(interaction.user, "voice", None)
+        if not member_voice or member_voice.channel != player.channel:
+            await interaction.response.send_message("Join Apollo’s voice channel to use these controls.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            message = await skip_current_track(player)
+        except Exception:
+            log.exception("Slash skip failed")
+            message = "Apollo could not skip. Your queue has not been intentionally cleared."
+        await interaction.followup.send(message, ephemeral=True)
 
     @tree.command(name="pause", description="Pause playback", guild=guild)
     async def pause(interaction: discord.Interaction):
