@@ -9,7 +9,7 @@ import discord
 import wavelink
 from discord import app_commands
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 COLOR = 0x243B70
 
 logging.basicConfig(
@@ -85,7 +85,7 @@ async def start_candidate_queue(player, candidates, status_message, first_label)
     first = True
     while queue:
         track = queue.pop(0)
-        player._apollo_attempted_encoded = track.encoded
+        mark_attempt(player, track)
         player._apollo_fallback_tracks = queue
         if status_message is not None:
             label = first_label if first else "⚠️ That upload failed. Trying"
@@ -189,8 +189,11 @@ def queue_summary(player):
     mode = getattr(player, "_apollo_repeat_mode", "off")
     def name(track):
         return discord.utils.escape_markdown(str(track.title).replace("\n", " ")[:85])
+    held = getattr(player, "_apollo_held_track", None)
     lines = ["**🎶 Apollo Queue**", f"Now playing: {name(current) if current else 'Nothing'}",
              f"Repeat: {mode.title()}", f"Upcoming: {len(remaining)}"]
+    if held is not None:
+        lines.append(f"Interrupted: {name(held)} (retained)")
     for index, track in enumerate(remaining[:10], 1):
         lines.append(f"{index}. {name(track)}")
     if len(remaining) > 10:
@@ -204,6 +207,69 @@ def clear_playlist(player):
     player._apollo_repeat_mode = "off"
     player._apollo_fallback_tracks = []
     player._apollo_attempted_encoded = None
+    player._apollo_attempt = None
+    player._apollo_attempt_track = None
+    player._apollo_held_track = None
+    player._apollo_watch_sample = None
+
+
+def mark_attempt(player, track):
+    """Distinguish different attempts, even when repeat uses the same encoding."""
+    player._apollo_attempted_encoded = track.encoded
+    player._apollo_attempt = object()
+    player._apollo_attempt_track = track
+    player._apollo_held_track = None
+    player._apollo_watch_sample = None
+
+
+async def hold_playlist(player, reason):
+    """Keep the interrupted item and pending queue intact; do not restart failed sources."""
+    track = getattr(player, "_apollo_attempt_track", None)
+    if track is None or not getattr(player, "_apollo_playlist_original", []):
+        return False
+    player._apollo_held_track = track
+    player._apollo_attempted_encoded = None
+    player._apollo_attempt = None
+    player._apollo_attempt_track = None
+    player._apollo_watch_sample = None
+    remaining = len(getattr(player, "_apollo_playlist_remaining", []))
+    log.warning("Playlist held: reason=%s remaining=%s", reason, remaining)
+    message = getattr(player, "_apollo_status_message", None)
+    if message is not None:
+        try:
+            await message.edit(content=f"⚠️ Playback interrupted: {reason}. "
+                               f"The interrupted track and {remaining} upcoming tracks are retained in memory. "
+                               "Use Queue to inspect them or Stop to clear.", embed=None, view=MusicControls())
+        except discord.HTTPException:
+            log.exception("Could not publish playlist interruption")
+    return True
+
+
+def observe_player(player, remote, now):
+    """Return a diagnosis only after 30 seconds of unchanged remote state."""
+    attempt = getattr(player, "_apollo_attempt", None)
+    if attempt is None or getattr(player, "paused", False) or (remote is not None and remote.paused):
+        player._apollo_watch_sample = None
+        return None
+    if remote is None or remote.track is None:
+        sample = ("missing", None)
+    elif remote.track.encoded != getattr(player, "_apollo_attempted_encoded", None):
+        sample = ("mismatch", None)
+    elif not remote.state.connected:
+        sample = ("voice", None)
+    elif getattr(remote.track, "is_stream", False):
+        player._apollo_watch_sample = None
+        return None
+    else:
+        sample = ("position", remote.state.position)
+    prior = getattr(player, "_apollo_watch_sample", None)
+    if prior is None or prior[:2] != (attempt, sample):
+        player._apollo_watch_sample = (attempt, sample, now, False)
+        return None
+    if now - prior[2] < 30 or prior[3]:
+        return None
+    player._apollo_watch_sample = (attempt, sample, prior[2], True)
+    return sample[0]
 
 
 def prepare_next_track(player, ended_track, reason):
@@ -242,6 +308,8 @@ class MusicControls(discord.ui.View):
                 await player.pause(True)
                 message = "⏸️ Playback paused."
             elif action == "resume":
+                if getattr(player, "_apollo_held_track", None) is not None:
+                    return await interaction.followup.send("Playback is interrupted, not paused. The queue is retained; use Queue to inspect it.", ephemeral=True)
                 await player.pause(False)
                 message = "▶️ Playback resumed."
             elif action == "skip":
@@ -305,7 +373,7 @@ async def start_next_playlist_track(player):
     status_message = getattr(player, "_apollo_status_message", None)
     while remaining:
         track = remaining.pop(0)
-        player._apollo_attempted_encoded = track.encoded
+        mark_attempt(player, track)
         player._apollo_fallback_tracks = []
         if status_message is not None:
             try:
@@ -318,6 +386,8 @@ async def start_next_playlist_track(player):
             return True
         except Exception:
             log.exception("Lavalink immediately rejected playlist track: title=%s", track.title)
+            # A held queue is handled, not exhausted. Do not consume more tracks.
+            return await hold_playlist(player, "Lavalink rejected the playback request")
     return False
 
 
@@ -415,7 +485,7 @@ async def play_query(interaction: discord.Interaction, query: str):
         player._apollo_playlist_original = list(playlist_tracks) if is_playlist else []
         player._apollo_repeat_mode = "off"
         player._apollo_fallback_tracks = [] if is_playlist else list(playlist_tracks[1:6])
-        player._apollo_attempted_encoded = track.encoded
+        mark_attempt(player, track)
         player._apollo_requester = member
         player._apollo_search_query = query
         player._apollo_can_try_soundcloud = not is_playlist and not query.strip().lower().startswith(("http://", "https://"))
@@ -438,7 +508,7 @@ async def play_query(interaction: discord.Interaction, query: str):
             "⏳ Trying",
         )
         if not started and is_playlist:
-            started = await start_next_playlist_track(player)
+            started = await hold_playlist(player, "Lavalink rejected the playback request")
         if not started and not is_playlist:
             started = await start_soundcloud_fallback(player)
         if not started:
@@ -600,7 +670,29 @@ def build_client(target):
             while not self.is_closed():
                 await asyncio.sleep(10)
                 try:
-                    await recover_lavalink_transport(node)
+                    reconnecting = await recover_lavalink_transport(node)
+                    if reconnecting or node.status is not wavelink.NodeStatus.CONNECTED:
+                        continue
+                    for guild_id, player in list(node.players.items()):
+                        if not isinstance(player, ApolloPlayer) or getattr(player, "_apollo_attempt", None) is None:
+                            continue
+                        try:
+                            attempt = player._apollo_attempt
+                            remote = await asyncio.wait_for(node.fetch_player_info(guild_id), timeout=5)
+                            if attempt is not getattr(player, "_apollo_attempt", None):
+                                continue
+                            diagnosis = observe_player(player, remote, time.monotonic())
+                            if diagnosis:
+                                log.warning("Playback watchdog: guild=%s diagnosis=%s", guild_id, diagnosis)
+                                if diagnosis in {"missing", "mismatch", "voice"}:
+                                    await hold_playlist(player, "Lavalink player or voice session is unavailable")
+                                else:
+                                    # An unchanged position can be temporary buffering. Warn, not restart.
+                                    message = getattr(player, "_apollo_status_message", None)
+                                    if message is not None:
+                                        await message.edit(content="⚠️ Lavalink playback appears stalled. The queue is intact.", view=MusicControls())
+                        except Exception:
+                            log.exception("Playback watchdog check failed: guild=%s", guild_id)
                 except Exception:
                     log.exception("Lavalink watchdog reconnect failed")
 
@@ -632,6 +724,9 @@ def build_client(target):
             if payload.track.encoded != getattr(player, "_apollo_attempted_encoded", None):
                 return
 
+            if await hold_playlist(player, "The audio source failed"):
+                return
+
             fallbacks = getattr(player, "_apollo_fallback_tracks", [])
             if fallbacks:
                 log.warning(
@@ -654,14 +749,22 @@ def build_client(target):
             clear_playlist(player)
             await finish_failed_playback(player)
 
+        async def on_wavelink_track_stuck(self, payload: wavelink.TrackStuckEventPayload):
+            player = payload.player
+            if isinstance(player, ApolloPlayer) and payload.track.encoded == getattr(player, "_apollo_attempted_encoded", None):
+                await hold_playlist(player, "Lavalink reported a stuck track")
+
         async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload):
             player = payload.player
             if not isinstance(player, ApolloPlayer):
                 return
             reason = payload.reason.lower()
-            if reason not in {"finished", "stopped"}:
-                return
             if payload.track.encoded != getattr(player, "_apollo_attempted_encoded", None):
+                return
+            if reason == "loadfailed":
+                await hold_playlist(player, "The audio source could not load")
+                return
+            if reason not in {"finished", "stopped"}:
                 return
             prepare_next_track(player, payload.track, reason)
             if await start_next_playlist_track(player):
@@ -730,6 +833,9 @@ def build_client(target):
     @tree.command(name="resume", description="Resume playback", guild=guild)
     async def resume(interaction: discord.Interaction):
         player = interaction.guild.voice_client if interaction.guild else None
+        if getattr(player, "_apollo_held_track", None) is not None:
+            await interaction.response.send_message("Playback is interrupted, not paused. The queue is retained.", ephemeral=True)
+            return
         if not isinstance(player, wavelink.Player) or not player.current:
             await interaction.response.send_message("Nothing is playing.", ephemeral=True)
             return
