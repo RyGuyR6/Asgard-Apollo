@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
-from bot import clear_playlist, hold_playlist, mark_attempt, observe_player
+from bot import ATTEMPT_KEY, clear_playlist, hold_playlist, mark_attempt, observe_player
 
 
 def player():
@@ -16,8 +16,8 @@ def player():
     return result
 
 
-def remote(position=100, connected=True, paused=False, encoded="first", is_stream=False):
-    return NS(track=NS(encoded=encoded, is_stream=is_stream), paused=paused,
+def remote(player, position=100, connected=True, paused=False, encoded="first", is_stream=False):
+    return NS(track=NS(encoded=encoded, is_stream=is_stream, extras={ATTEMPT_KEY: player._apollo_attempt}), paused=paused,
               state=NS(position=position, connected=connected))
 
 
@@ -57,16 +57,16 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
 
     def test_progress_resets_watchdog(self):
         p = player()
-        self.assertIsNone(observe_player(p, remote(100), 0))
-        self.assertIsNone(observe_player(p, remote(200), 30))
-        self.assertEqual(observe_player(p, remote(200), 60), "position")
+        self.assertIsNone(observe_player(p, remote(p, 100), 0))
+        self.assertIsNone(observe_player(p, remote(p, 200), 30))
+        self.assertEqual(observe_player(p, remote(p, 200), 60), "position")
 
     def test_pause_and_stream_not_stall(self):
         p = player()
-        self.assertIsNone(observe_player(p, remote(paused=True), 0))
-        self.assertIsNone(observe_player(p, remote(paused=True), 60))
-        self.assertIsNone(observe_player(p, remote(is_stream=True), 0))
-        self.assertIsNone(observe_player(p, remote(is_stream=True), 60))
+        self.assertIsNone(observe_player(p, remote(p, paused=True), 0))
+        self.assertIsNone(observe_player(p, remote(p, paused=True), 60))
+        self.assertIsNone(observe_player(p, remote(p, is_stream=True), 0))
+        self.assertIsNone(observe_player(p, remote(p, is_stream=True), 60))
 
     def test_new_attempt_resets_even_same_encoding(self):
         p = player()
@@ -76,5 +76,5 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
 
     def test_disconnected_voice_diagnosis(self):
         p = player()
-        observe_player(p, remote(connected=False), 0)
-        self.assertEqual(observe_player(p, remote(connected=False), 30), "voice")
+        observe_player(p, remote(p, connected=False), 0)
+        self.assertEqual(observe_player(p, remote(p, connected=False), 30), "voice")
