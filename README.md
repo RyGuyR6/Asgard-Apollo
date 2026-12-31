@@ -44,3 +44,9 @@ Create a Spotify developer app to get the client ID and secret, and add these va
 ## Tests
 
 Python 3.13: `pip install -r requirements.txt`; `python -m unittest discover -s tests -v`.
+
+### Playback interruption and queue safety
+
+Apollo correlates each new playback attempt with a unique Lavalink track user-data token. The track encoding is not a stable identifier because Lavalink serializes the current playback position. A matching token and source identity permit valid progress and natural finish; missing or different tokens still hold the queue after the watchdog interval rather than replay or discard entries. Genuine source/voice failures also remain held.
+
+The queue is process-memory only. Queue shows the interrupted song and a preview of up to ten upcoming tracks; it does not export the complete queue. A service restart or deployment loses the current queue, so wait until it is no longer needed or obtain the owner's explicit agreement before restarting. Re-enter the playlist URL after a restart to build a new queue.

@@ -1,15 +1,17 @@
 import asyncio
+import copy
 import logging
 import os
 import random
 import time
+import uuid
 from urllib.parse import urlsplit
 
 import discord
 import wavelink
 from discord import app_commands
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 COLOR = 0x243B70
 
 logging.basicConfig(
@@ -85,7 +87,7 @@ async def start_candidate_queue(player, candidates, status_message, first_label)
     first = True
     while queue:
         track = queue.pop(0)
-        mark_attempt(player, track)
+        attempt_track = mark_attempt(player, track)
         player._apollo_fallback_tracks = queue
         if status_message is not None:
             label = first_label if first else "⚠️ That upload failed. Trying"
@@ -99,7 +101,7 @@ async def start_candidate_queue(player, candidates, status_message, first_label)
                 log.exception("Could not update candidate playback status")
         first = False
         try:
-            await player.play(track)
+            await player.play(attempt_track)
             return True
         except Exception:
             # Lavalink can reject the REST play request before emitting a
@@ -213,13 +215,47 @@ def clear_playlist(player):
     player._apollo_watch_sample = None
 
 
+ATTEMPT_KEY = "apollo_play_attempt"
+
+
 def mark_attempt(player, track):
-    """Distinguish different attempts, even when repeat uses the same encoding."""
+    """Send a new identity in Lavalink userData, without mutating queued tracks.
+
+    LavaPlayer encodes playback position into track.encoded, so the bytes
+    returned during playback/end events are not a stable track identity.
+    """
+    attempt = uuid.uuid4().hex
+    outbound = copy.copy(track)
+    outbound.extras = {**dict(getattr(track, "extras", {})), ATTEMPT_KEY: attempt}
     player._apollo_attempted_encoded = track.encoded
-    player._apollo_attempt = object()
+    player._apollo_attempt = attempt
     player._apollo_attempt_track = track
     player._apollo_held_track = None
     player._apollo_watch_sample = None
+    return outbound
+
+
+def matches_attempt(player, track):
+    """Only the current server-echoed attempt may affect playback/queue state."""
+    attempt = getattr(player, "_apollo_attempt", None)
+    if not isinstance(attempt, str) or not attempt or track is None:
+        return False
+    try:
+        token = dict(getattr(track, "extras", {})).get(ATTEMPT_KEY)
+    except (TypeError, ValueError):
+        return False
+    if token != attempt:
+        return False
+    original = getattr(player, "_apollo_attempt_track", None)
+    if original is None:
+        return False
+    # Exact source identity must agree when available. Never infer identity
+    # from a title, duration, or position, or accept an absent attempt token.
+    for field in ("identifier", "source"):
+        expected = getattr(original, field, None)
+        if expected is not None and getattr(track, field, None) != expected:
+            return False
+    return True
 
 
 async def hold_playlist(player, reason):
@@ -248,16 +284,16 @@ async def hold_playlist(player, reason):
 def observe_player(player, remote, now):
     """Return a diagnosis only after 30 seconds of unchanged remote state."""
     attempt = getattr(player, "_apollo_attempt", None)
-    if attempt is None or getattr(player, "paused", False) or (remote is not None and remote.paused):
+    if attempt is None or getattr(player, "paused", False):
         player._apollo_watch_sample = None
         return None
     if remote is None or remote.track is None:
         sample = ("missing", None)
-    elif remote.track.encoded != getattr(player, "_apollo_attempted_encoded", None):
+    elif not matches_attempt(player, remote.track):
         sample = ("mismatch", None)
     elif not remote.state.connected:
         sample = ("voice", None)
-    elif getattr(remote.track, "is_stream", False):
+    elif remote.paused or getattr(remote.track, "is_stream", False):
         player._apollo_watch_sample = None
         return None
     else:
@@ -370,7 +406,7 @@ async def start_next_playlist_track(player):
     status_message = getattr(player, "_apollo_status_message", None)
     while remaining:
         track = remaining.pop(0)
-        mark_attempt(player, track)
+        attempt_track = mark_attempt(player, track)
         player._apollo_fallback_tracks = []
         if status_message is not None:
             try:
@@ -378,7 +414,7 @@ async def start_next_playlist_track(player):
             except discord.HTTPException:
                 log.exception("Could not update playlist playback status")
         try:
-            await player.play(track)
+            await player.play(attempt_track)
             log.info("Started queued playlist track: title=%s remaining=%s", track.title, len(remaining))
             return True
         except Exception:
@@ -520,6 +556,7 @@ async def play_query(interaction: discord.Interaction, query: str):
         player._apollo_playlist_original = list(playlist_tracks) if is_playlist else []
         player._apollo_repeat_mode = "off"
         player._apollo_fallback_tracks = [] if is_playlist else list(playlist_tracks[1:6])
+        # Invalidate earlier events before awaiting the new status message.
         mark_attempt(player, track)
         player._apollo_requester = member
         player._apollo_search_query = query
@@ -714,7 +751,7 @@ def build_client(target):
                         try:
                             attempt = player._apollo_attempt
                             remote = await asyncio.wait_for(node.fetch_player_info(guild_id), timeout=5)
-                            if attempt is not getattr(player, "_apollo_attempt", None):
+                            if attempt != getattr(player, "_apollo_attempt", None):
                                 continue
                             diagnosis = observe_player(player, remote, time.monotonic())
                             if diagnosis:
@@ -735,7 +772,7 @@ def build_client(target):
             player = payload.player
             if not isinstance(player, ApolloPlayer):
                 return
-            if payload.track.encoded != getattr(player, "_apollo_attempted_encoded", None):
+            if not matches_attempt(player, payload.track):
                 return
             message = getattr(player, "_apollo_status_message", None)
             if message is None:
@@ -756,7 +793,7 @@ def build_client(target):
             player = payload.player
             if not isinstance(player, ApolloPlayer):
                 return
-            if payload.track.encoded != getattr(player, "_apollo_attempted_encoded", None):
+            if not matches_attempt(player, payload.track):
                 return
 
             if await hold_playlist(player, "The audio source failed"):
@@ -786,7 +823,7 @@ def build_client(target):
 
         async def on_wavelink_track_stuck(self, payload: wavelink.TrackStuckEventPayload):
             player = payload.player
-            if isinstance(player, ApolloPlayer) and payload.track.encoded == getattr(player, "_apollo_attempted_encoded", None):
+            if isinstance(player, ApolloPlayer) and matches_attempt(player, payload.track):
                 await hold_playlist(player, "Lavalink reported a stuck track")
 
         async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload):
@@ -794,7 +831,7 @@ def build_client(target):
             if not isinstance(player, ApolloPlayer):
                 return
             reason = payload.reason.lower()
-            if payload.track.encoded != getattr(player, "_apollo_attempted_encoded", None):
+            if not matches_attempt(player, payload.track):
                 return
             if reason == "loadfailed":
                 await hold_playlist(player, "The audio source could not load")
@@ -803,7 +840,9 @@ def build_client(target):
             # must not advance the queue again.
             if reason != "finished" or getattr(player, "_apollo_skip_busy", False):
                 return
-            prepare_next_track(player, payload.track, reason)
+            # Repeat must replay the original unpositioned track, not the
+            # server-encoded track at the end of its playback.
+            prepare_next_track(player, player._apollo_attempt_track, reason)
             if await start_next_playlist_track(player):
                 return
             clear_playlist(player)
